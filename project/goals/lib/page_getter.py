@@ -3,6 +3,7 @@ import random
 import tomllib as toml
 from pathlib import Path
 from time import sleep
+from urllib.parse import urlsplit
 
 import undetected_chromedriver as uc
 from selenium.common.exceptions import NoSuchElementException, TimeoutException
@@ -73,8 +74,8 @@ class StravaData:
         try:
             self._find_and_fill_element("input[data-cy='email']", "STRAVA_USER")
         except NoSuchElementException as e:
-            self._dump_debug("login-email")
-            raise NoSuchElementException("Email field not found.") from e
+            page = self._dump_debug("login-email")
+            raise NoSuchElementException(f"Email field not found. {page}") from e
 
         self._press_login_button()
 
@@ -92,10 +93,10 @@ class StravaData:
                 "input[data-cy='password']", "STRAVA_PASSWORD"
             )
         except NoSuchElementException as e:
-            self._dump_debug("login-password")
+            page = self._dump_debug("login-password")
             raise NoSuchElementException(
                 "Password field not found -- Strava may be showing a captcha "
-                "or verification challenge (see the saved screenshot)."
+                f"or verification challenge (see the saved screenshot). {page}"
             ) from e
 
         self._press_login_button()
@@ -150,24 +151,55 @@ class StravaData:
             )
             self._browser.execute_script("arguments[0].click();", login_button)
         except NoSuchElementException as e:
-            self._dump_debug("login-button")
-            raise NoSuchElementException("Login button not found.") from e
+            page = self._dump_debug("login-button")
+            raise NoSuchElementException(f"Login button not found. {page}") from e
 
     def _dump_debug(self, label):
-        # Save a screenshot + page HTML so a failed login can be diagnosed
-        # without watching the (headless) browser live. Never raises. Defaults
-        # to a "debug" dir next to the code (/data/sites/strava/debug); override
-        # with DEBUG_DIR in .conf.
-        with contextlib.suppress(Exception):
-            debug_dir = Path(
-                self._conf.get("DEBUG_DIR") or self._base_dir / "debug"
-            )
+        # Save the page HTML and a screenshot so a failed run can be diagnosed
+        # without watching the (headless) browser live. Defaults to a "debug"
+        # dir next to the code (/data/sites/strava/debug); override with
+        # DEBUG_DIR in .conf.
+        #
+        # Never raises. Returns one line for the error message: which page the
+        # browser was on, and what could not be saved. Each step stands alone:
+        # when Chrome cannot take a screenshot, the HTML is still saved.
+        debug_dir = Path(self._conf.get("DEBUG_DIR") or self._base_dir / "debug")
+        stem = debug_dir / f"strava-{label}"
+
+        def save_html():
             debug_dir.mkdir(parents=True, exist_ok=True)
-            stem = debug_dir / f"strava-{label}"
-            self._browser.save_screenshot(f"{stem}.png")
-            Path(f"{stem}.html").write_text(
-                self._browser.page_source, encoding="utf-8"
-            )
+            Path(f"{stem}.html").write_text(self._browser.page_source, encoding="utf-8")
+
+        def save_screenshot():
+            debug_dir.mkdir(parents=True, exist_ok=True)
+            # selenium hides a write error and returns False instead
+            if not self._browser.save_screenshot(f"{stem}.png"):
+                raise OSError("file not written")
+
+        try:
+            details = [self._describe_page()]
+        except Exception as e:
+            details = [f"Page unknown: {self._first_line(e)}."]
+
+        for name, save in (("HTML", save_html), ("Screenshot", save_screenshot)):
+            try:
+                save()
+            except Exception as e:
+                details.append(f"{name} not saved: {self._first_line(e)}.")
+
+        return " ".join(details)
+
+    def _describe_page(self):
+        # The message goes to the cron mail and the Logs table: leave out the
+        # query and the fragment, a login page can carry tokens there.
+        url = urlsplit(self._browser.current_url)
+        return f"Page: {self._browser.title!r} {url.scheme}://{url.netloc}{url.path}."
+
+    @staticmethod
+    def _first_line(error):
+        # selenium adds a long browser stacktrace after the first line
+        text = getattr(error, "msg", None) or str(error) or type(error).__name__
+        return text.splitlines()[0]
 
     def _get_leaderboard_page(self):
         _id = self._conf["STRAVA_LEADERBOARD_ID"]
@@ -195,11 +227,11 @@ class StravaData:
                 leaderbord = get_data()
 
         if leaderbord is None:
-            self._dump_debug("leaderboard")
+            page = self._dump_debug("leaderboard")
             txt = "Leaderboard not found."
             if msg:
                 txt += f" {msg}"
-            raise NoSuchElementException(txt)
+            raise NoSuchElementException(f"{txt} {page}")
 
         return leaderbord.get_attribute("outerHTML")
 
